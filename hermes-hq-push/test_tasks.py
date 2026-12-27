@@ -574,7 +574,7 @@ def test_reconcile_puts_the_job_in_that_bots_own_schedule(tmp_path):
 # 0.9.33: due words and the due said back, a bot taking its part, start now
 # ---------------------------------------------------------------------------
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 
 def test_due_words_resolve_against_the_gateways_today():
@@ -1119,6 +1119,75 @@ def test_a_persons_task_check_keeps_its_time_while_ours_comes_and_goes(tmp_path)
         s.update_route(task["id"], task["rev"], {"status": "done"})
         tasks.reconcile_prep_job(s, "otto")
         assert cron_jobs.get_job(ours["id"]) is None and cron_jobs.get_job(theirs["id"]) == theirs
+
+
+# ---------------------------------------------------------------------------
+# The computer's clock on one time zone, Hermes set to another (a rented server is usually on UTC)
+# ---------------------------------------------------------------------------
+
+def _looks_again(tmp_path, at):
+    """A store with one task of otto's that he looks at again at ``at``."""
+    s = tasks.Store(tmp_path / "tasks.db")
+    task = s.create(bot_task(prep=True), created_by="otto", source={})
+    s.update_bot(task["id"], "otto", next_check=datetime.fromtimestamp(at, tz=timezone.utc).isoformat())
+    return s
+
+
+@needs_cron
+@pytest.mark.parametrize("server, hermes", [("UTC", "America/New_York"), ("UTC", "Asia/Tokyo"),
+                                            ("America/New_York", "Asia/Tokyo"), ("Asia/Tokyo", "Asia/Tokyo")])
+@pytest.mark.parametrize("ahead", [30 * 60, 10 * 3600])
+def test_task_check_runs_at_the_planned_moment_whatever_the_servers_zone(tmp_path, monkeypatch, two_clocks, server,
+                                                                       hermes, ahead):
+    home = two_clocks(server, hermes)
+    at = int(time.time() + ahead) // 60 * 60
+    s = _looks_again(tmp_path, at)
+    tasks.reconcile_prep_job(s, "otto", home)
+    with cron_jobs.use_cron_store(home):
+        job = cron_jobs.get_job(tasks.recorded_job_id(s, "check", "otto"))
+        assert job is not None   # a time read as past is refused by Hermes, and nothing was armed
+        assert datetime.fromisoformat(job["schedule"]["run_at"]).timestamp() == at
+        rewritten = []
+        monkeypatch.setattr(cron_jobs, "update_job", lambda job_id, updates: rewritten.append(updates))
+        tasks.reconcile_prep_job(s, "otto", home)
+        assert rewritten == []   # armed for that moment already
+
+
+@needs_cron
+def test_a_check_armed_at_the_wrong_hour_is_moved(tmp_path, two_clocks):
+    home = two_clocks("UTC", "America/New_York")
+    at = int(time.time() + 10 * 3600) // 60 * 60
+    s = _looks_again(tmp_path, at)
+    with tasks._cron_home(home):   # as an earlier version wrote it: the server's wall time, no offset
+        old = tasks.create_own_job(cron_jobs, s, "check", "otto", tasks.CHECK_JOB_NAME, prompt=tasks.PREP_JOB_PROMPT,
+                                   schedule=time.strftime("%Y-%m-%dT%H:%M", time.localtime(at)))
+        assert datetime.fromisoformat(old["schedule"]["run_at"]).timestamp() != at
+        tasks.reconcile_prep_job(s, "otto", home)
+        moved = cron_jobs.get_job(old["id"])
+        assert datetime.fromisoformat(moved["schedule"]["run_at"]).timestamp() == at
+        assert len(cron_jobs.list_jobs(include_disabled=True)) == 1
+
+
+@needs_cron
+def test_today_the_due_words_and_quiet_hours_follow_the_zone_set_in_hermes(tmp_path, two_clocks):
+    now = datetime.fromisoformat("2026-11-04T15:30:00+00:00").timestamp()   # past midnight in Tokyo, a day later
+    tokyo, new_york = two_clocks("UTC", "Asia/Tokyo"), two_clocks("UTC", "America/New_York", bot="ivy")
+    s = tasks.Store(tmp_path / "tasks.db", clock=lambda: now)
+    with tasks._cron_home(tokyo):
+        assert tasks.today_line(now) == "Now: Thursday, Nov 5, 2026, 12:30 AM JST."
+        assert tasks.resolve_due("today", now) == "2026-11-05"
+        assert tasks.resolve_due("today 17:00", now) == "2026-11-05T17:00:00+09:00"
+        assert tasks.resolve_due("2026-11-06T08:15", now) == "2026-11-06T08:15:00+09:00"
+        assert tasks.due_said("2026-11-05T08:00:00+00:00", now) == "today (Thu Nov 5), 5:00 PM"
+        assert tasks.due_plain("2026-11-05T08:00:00+00:00") == "Thu Nov 5, 5:00 PM"
+        assert s._today() == "2026-11-05" and s._quiet_now(s.get_settings())
+        # A day alone rings at 9:00 there, so its check comes at 8:00 there.
+        assert tasks.check_at({"watch": "a reply", "due": "2026-11-06"}) == datetime.fromisoformat(
+            "2026-11-06T08:00:00+09:00").timestamp()
+    with tasks._cron_home(new_york):   # each bot's own zone, in one process
+        assert tasks.today_line(now) == "Now: Wednesday, Nov 4, 2026, 10:30 AM EST."
+        assert tasks.resolve_due("2026-07-06T08:15", now) == "2026-07-06T08:15:00-04:00"   # that date's offset
+        assert s._today() == "2026-11-04" and not s._quiet_now(s.get_settings())
 
 
 # ---------------------------------------------------------------------------

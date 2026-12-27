@@ -9,6 +9,7 @@ import sys
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -993,6 +994,45 @@ def test_the_stop_answer_rearms_the_job_and_accepting_a_goal_arms_its_lead(tmp_p
         undone = goals.answer_offer(w.store, offered["id"], "undo")
         goals.settle(w.store, undone)
         assert _ours(w.store, "juno") is None
+
+
+@needs_cron
+@pytest.mark.parametrize("server, hermes", [("UTC", "America/New_York"), ("UTC", "Asia/Tokyo"),
+                                            ("America/New_York", "Asia/Tokyo")])
+def test_the_check_in_and_quiet_hours_follow_the_zone_set_in_hermes(tmp_path, monkeypatch, two_clocks, server, hermes):
+    home, zone = two_clocks(server, hermes), ZoneInfo(hermes)
+    clock = Clock(WEDNESDAY.replace(tzinfo=zone))
+    s = store(tmp_path, clock)
+    a_goal(s)
+
+    def armed():
+        goals.reconcile_checkin_job(s, "otto", home)
+        with cron_jobs.use_cron_store(home):
+            return datetime.fromisoformat(_ours(s)["schedule"]["run_at"])
+    monday = MONDAY_AFTER.replace(hour=8, tzinfo=zone)
+    assert armed().timestamp() == monday.timestamp()
+    clock.to(MONDAY_AFTER.replace(tzinfo=zone))   # due already: a minute and a half on
+    assert armed().timestamp() == (clock.now + 90) // 60 * 60
+    clock.to(MONDAY_AFTER.replace(hour=22, minute=30, tzinfo=zone))   # due, but it's quiet until 8:00 there
+    assert armed().timestamp() == (monday + timedelta(days=1)).timestamp()
+    clock.to(MONDAY_AFTER.replace(tzinfo=zone))
+    s.put_settings({"prep_per_day": 0, "quiet_start": "00:00", "quiet_end": "00:00"})   # today's runs are used up
+    assert armed().timestamp() == (monday + timedelta(days=1)).replace(hour=0).timestamp()
+    rewritten = []
+    monkeypatch.setattr(cron_jobs, "update_job", lambda job_id, updates: rewritten.append(updates))
+    assert armed() and rewritten == []
+
+
+@needs_cron
+def test_a_goals_pace_counts_days_in_the_zone_set_in_hermes(two_clocks):
+    now = datetime.fromisoformat("2026-11-04T15:30:00+00:00").timestamp()
+    goal = {"created_at": "2026-11-04T15:15:00Z", "due": "2026-11-10"}
+    with tasks._cron_home(two_clocks("UTC", "Asia/Tokyo")):   # Nov 5 there already
+        out = goals.pace(goal, [], now)
+        assert (out["days_total"], out["days_gone"], out["days_left"]) == (5, 0, 5)
+    with tasks._cron_home(two_clocks("UTC", "America/New_York", bot="ivy")):   # a due day stays that day
+        out = goals.pace(goal, [], now)
+        assert (out["days_total"], out["days_gone"], out["days_left"]) == (6, 0, 6)
 
 
 # ---------------------------------------------------------------------------

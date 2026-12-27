@@ -34,7 +34,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import closing, contextmanager
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import Callable
 
@@ -201,6 +201,28 @@ def new_id() -> str:
 
 def _iso(clock: Callable[[], float]) -> str:
     return datetime.fromtimestamp(clock(), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def hermes_zone() -> tzinfo | None:
+    """The time zone set in Hermes (``timezone:`` in the active bot's config.yaml, or ``HERMES_TIMEZONE``), the one
+    its scheduler goes by. ``None`` when none is set: datetime then takes the computer's own. A rented server's
+    clock is usually on UTC, so its own zone is rarely the user's."""
+    try:
+        from hermes_time import get_timezone
+        return get_timezone()
+    except Exception:
+        return None
+
+
+def local_time(at: float) -> datetime:
+    """``at`` (epoch seconds) on Hermes's clock, with its offset."""
+    return datetime.fromtimestamp(at, tz=timezone.utc).astimezone(hermes_zone())
+
+
+def from_wall(moment: datetime) -> datetime:
+    """A wall time without an offset, read on Hermes's clock: it gets the offset of that very date."""
+    zone = hermes_zone()
+    return moment.replace(tzinfo=zone) if zone else moment.astimezone()
 
 
 def _seconds(iso: str) -> float:
@@ -464,7 +486,7 @@ def _clock_minutes(text: str) -> int | None:
 
 def resolve_due(value, now: float) -> str | None:
     """A bot's ``due`` as stored: "today"/"tomorrow"/a weekday (+ an optional time) become a date or a moment
-    with the gateway's own offset, a moment without an offset gets it too, and a date stays a date. Raises
+    with the offset of Hermes's own zone, a moment without an offset gets it too, and a date stays a date. Raises
     ``TaskError(400)`` for one it can't read (the bot is told how to say it). Build 755's first capture stored
     "tomorrow" for "today": the bot copied the example date in the old description, and nothing told it the date."""
     if value is None or (isinstance(value, str) and not value.strip()):
@@ -472,7 +494,7 @@ def resolve_due(value, now: float) -> str | None:
     if not isinstance(value, str):
         raise TaskError(400, "Couldn't read that due date. " + DUE_HELP)
     text = value.strip()
-    today = datetime.fromtimestamp(now).date()
+    today = local_time(now).date()
     words = _DUE_WORDS.fullmatch(text.lower())
     if words:
         word, clock = words.group(1), words.group(2)
@@ -488,7 +510,7 @@ def resolve_due(value, now: float) -> str | None:
         minutes = _clock_minutes(clock)
         if minutes is None:
             raise TaskError(400, f"Couldn't read the time \"{clock}\". " + DUE_HELP)
-        moment = datetime(day.year, day.month, day.day, minutes // 60, minutes % 60).astimezone()
+        moment = from_wall(datetime(day.year, day.month, day.day, minutes // 60, minutes % 60))
         return moment.isoformat(timespec="seconds")
     try:
         return date.fromisoformat(text).isoformat()
@@ -499,21 +521,21 @@ def resolve_due(value, now: float) -> str | None:
     except ValueError:
         raise TaskError(400, f"Couldn't read the due date \"{text}\". " + DUE_HELP) from None
     if moment.tzinfo is None:
-        moment = moment.astimezone()  # a wall time: the gateway's own zone, offset for that very date
+        moment = from_wall(moment)
     return moment.isoformat(timespec="seconds")
 
 
 def due_said(due, now: float) -> str | None:
-    """The stored due in words, from the gateway's today: "today (Wed Nov 4), 5:00 PM", "tomorrow (Thu Nov 5)",
+    """The stored due in words, from Hermes's today: "today (Wed Nov 4), 5:00 PM", "tomorrow (Thu Nov 5)",
     "Fri Nov 13". Goes back to the bot with every add, so what it tells the user matches the card."""
     parsed = _parse_due(due)
     if not parsed:
         return None
     moment, has_time = parsed
     if has_time and moment.tzinfo is not None:
-        moment = moment.astimezone(datetime.fromtimestamp(now).astimezone().tzinfo)
+        moment = moment.astimezone(hermes_zone())
     day = moment.date()
-    today = datetime.fromtimestamp(now).date()
+    today = local_time(now).date()
     stamp = f"{day.strftime('%a %b')} {day.day}"
     gap = (day - today).days
     words = {0: f"today ({stamp})", 1: f"tomorrow ({stamp})", -1: f"yesterday ({stamp})"}.get(gap, stamp)
@@ -529,7 +551,7 @@ def due_plain(due) -> str | None:
         return None
     moment, has_time = parsed
     if has_time and moment.tzinfo is not None:
-        moment = moment.astimezone()
+        moment = moment.astimezone(hermes_zone())
     words = f"{moment.strftime('%a %b')} {moment.day}"
     if has_time:
         words += ", " + moment.strftime("%I:%M %p").lstrip("0")
@@ -862,7 +884,7 @@ def _when(due) -> float | None:
     when, has_time = parsed
     if not has_time:
         when = when.replace(hour=DAY_ALERT, minute=0)
-    return when.timestamp()
+    return (when if when.tzinfo else from_wall(when)).timestamp()
 
 
 def run_at(task: dict) -> float | None:
@@ -886,13 +908,8 @@ def check_at(task: dict) -> float | None:
     adding it to the list": the bot looks for what it's watching for, and drafts the next move, just before."""
     if not task.get("watch"):
         return None
-    parsed = _parse_due(task.get("due"))
-    if parsed is None:
-        return None
-    when, has_time = parsed
-    if not has_time:
-        when = when.replace(hour=DAY_ALERT, minute=0)
-    return when.timestamp() - CHECK_LEAD
+    due = _when(task.get("due"))
+    return None if due is None else due - CHECK_LEAD
 
 
 # ---------------------------------------------------------------------------
@@ -910,7 +927,7 @@ class Store:
                 local_now: Callable[[], time.struct_time] | None = None):
         self.path = Path(path)
         self.clock = clock
-        self.local_now = local_now or (lambda: time.localtime(self.clock()))
+        self.local_now = local_now or (lambda: local_time(self.clock()).timetuple())
         with closing(self._db()) as db, db:
             db.executescript("""
                 create table if not exists tasks (
@@ -2564,18 +2581,17 @@ def ensure_check_job(at: float, store: "Store", profile: str) -> None:
         from cron import jobs as cron_jobs
     except Exception:
         return
-    when = time.strftime("%Y-%m-%dT%H:%M", time.localtime(at))
+    when = local_time(at).isoformat(timespec="minutes")   # with its offset, so Hermes can't read it in another zone
     try:
         job = own_job(cron_jobs, store, "check", profile, CHECK_JOB_NAME, PREP_JOB_MARK)
         if job is None:
             create_own_job(cron_jobs, store, "check", profile, CHECK_JOB_NAME, prompt=PREP_JOB_PROMPT, schedule=when)
             log.info("hermes-hq-push: tasks check job set for %s", when)
             return
-        display = (job.get("schedule") or {}).get("display") or ""
         updates = {}
         if (job.get("prompt") or "") != PREP_JOB_PROMPT:
             updates["prompt"] = PREP_JOB_PROMPT
-        if display != f"once at {when.replace('T', ' ')}" or not job.get("enabled", True):
+        if _when((job.get("schedule") or {}).get("run_at")) != _when(when) or not job.get("enabled", True):
             updates.update(schedule=when, enabled=True, state="scheduled")
         if updates:
             cron_jobs.update_job(job["id"], updates)
@@ -2690,9 +2706,9 @@ def keeper_line(names: list[str]) -> str:
 
 
 def today_line(now: float) -> str:
-    """The gateway's own date and time, so "today" and "tomorrow" mean the user's (build 755: "today" was saved as
+    """The date and time on Hermes's clock, so "today" and "tomorrow" mean the user's (build 755: "today" was saved as
     the next day — nothing told the bot the date)."""
-    moment = datetime.fromtimestamp(now).astimezone()
+    moment = local_time(now)
     return (f"Now: {moment.strftime('%A')}, {moment.strftime('%b')} {moment.day}, {moment.year}, "
             f"{moment.strftime('%I:%M %p').lstrip('0')} {moment.strftime('%Z')}.")
 
