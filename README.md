@@ -674,7 +674,8 @@ refresh is considered (the older `DISPATCH_BROWSER_` prefix is also accepted):
   age-based refresh; an outdated installed Chrome still refreshes after the default 20 minutes idle. This is separate
   from on-demand idle shutdown.
 - `HERMES_HQ_BROWSER_REFRESH_AGE_HOURS`: minimum Chrome age, default **1 hour**. Negative, invalid or NaN values
-  for either threshold use the default. Refreshes stay staggered; a never-used Chrome keeps its longer four-hour grace.
+  for either threshold use the default. Refreshes stay staggered; a Chrome nobody has used since it started keeps its
+  longer four-hour grace.
 
 For example, to wait three hours after the last browser use, add this to `~/.hermes/.env` (or the active profile's `.env`):
 
