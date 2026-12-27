@@ -99,6 +99,8 @@ its due reminders unopened (push.TasksWatcher).
 ``claude setup-token``), from what each reply says, and tells apps why another provider has no number.
 0.9.112: config_yaml.py reads config.yaml with the reader Hermes itself uses, so a connector tool set to Needs approval
 or Auto-review asks on an install without PyYAML too (it ran without asking there).
+0.9.113: Task check and Goal check-in run at the hour planned on the clock set in Hermes (they were read hours off on a
+server with another zone), and each run gets a new job, so the next check comes too.
 """
 import importlib.util
 import logging
