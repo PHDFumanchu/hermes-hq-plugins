@@ -1124,14 +1124,51 @@ def _draft_tool(ctx):
         log.warning("hermes-hq-push: draft_message tool not registered", exc_info=True)
 
 
+def _is_pure_inbox_cron(get_session_env) -> bool:
+    """Whether the active cron run delivers exclusively to the interactive Hermes HQ Inbox (``deliver="inbox"``).
+
+    ``HERMES_CRON_AUTO_DELIVER_PLATFORM`` only reflects ``targets[0]``, so multi-target jobs such as
+    ``deliver="inbox,telegram:..."`` also publish ``"inbox"`` there. Look up the running job via its per-run
+    ``tools.mcp.policy._run_key`` ContextVar (``cron:<job_id>:<execution_id>``) and verify every resolved
+    delivery target is ``inbox`` with no skipped secondary destinations; fail closed otherwise.
+    """
+    if (get_session_env("HERMES_CRON_AUTO_DELIVER_PLATFORM") or "").strip().lower() != "inbox":
+        return False
+    try:
+        from tools.mcp.policy import _run_key
+        run_key = str(_run_key.get() or "")
+        if not run_key.startswith("cron:"):
+            return False
+        rest = run_key[5:]
+        if ":" not in rest:
+            return False
+        job_id, exec_id = rest.rsplit(":", 1)
+        if not job_id or not exec_id:
+            return False
+        from cron.jobs import get_job
+        from cron.scheduler_delivery import _resolve_delivery_targets
+        job = get_job(job_id)
+        if not isinstance(job, dict):
+            return False
+        skipped: list = []
+        targets = _resolve_delivery_targets(job, skipped=skipped)
+        return bool(targets) and not skipped and all(
+            isinstance(t, dict) and (str(t.get("platform") or "").strip().lower() == "inbox")
+            for t in targets
+        )
+    except Exception:
+        log.debug("hermes-hq-push: inbox cron check failed", exc_info=True)
+        return False
+
+
 def _in_app_chat() -> bool:
-    """This turn's chat is one the app shows: a `hermes serve` turn, or a turn the messaging gateway or managed
+    """This turn's chat is one the app shows: a `hermes serve` turn, a turn the messaging gateway or managed
     worker runs in a local app chat (e.g. a unified gateway Bot Chat, or a job's report handed to a Bot Chat),
-    whose tool calls the chat keeps."""
+    or a pure `deliver="inbox"` cron run whose session is opened directly in the Hermes HQ Inbox."""
     try:
         from gateway.session_context import bound_session_key, get_session_env
         if get_session_env("HERMES_CRON_SESSION"):
-            return False
+            return _is_pure_inbox_cron(get_session_env)
         key = bound_session_key()
         if key:
             return gateway_logins._local_chat(key)
