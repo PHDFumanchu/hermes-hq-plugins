@@ -7,6 +7,7 @@ import os
 import sqlite3
 import sys
 import time
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -949,6 +950,128 @@ def test_goals_off_removes_the_job_and_on_brings_it_back(tmp_path):
         s.put_settings({"enabled": True})
         goals.reconcile_all(s, home_for=lambda bot: tmp_path)
         assert _ours(s) is not None
+
+
+def _run_starts(job):
+    """Hermes fires a one-time job: its one run is counted before the bot's first word. The run's session id."""
+    assert cron_jobs.claim_dispatch(job["id"])
+    return f"cron_{job['id']}_20261104_080000"
+
+
+@needs_cron
+def test_the_check_in_comes_every_week_not_only_once(tmp_path, monkeypatch):
+    monkeypatch.setattr(tasks, "bot_home", lambda profile: tmp_path)
+    clock = Clock()
+    w = Wired(tmp_path, clock=clock)
+    goal = a_goal(w.store)
+    with cron_jobs.use_cron_store(tmp_path):
+        goals.reconcile_checkin_job(w.store, "otto")
+        for week in range(3):
+            monday = MONDAY_AFTER.replace(hour=8) + timedelta(weeks=week)
+            job = _ours(w.store)
+            assert job["state"] == "scheduled" and job["enabled"] and job["next_run_at"]
+            assert job["schedule"]["display"] == f"once at {monday:%Y-%m-%d %H:%M}"
+            clock.to(monday)
+            run = _run_starts(job)
+            assert w.call("goals_next_review", session_id=run)["id"] == goal["id"]
+            w.call("goals_offer", {"kind": "checkin", "goal": goal["id"], "summary": "On track."}, session_id=run)
+            assert "stop" in w.call("goals_next_review", session_id=run)
+            assert cron_jobs.get_job(job["id"]) is not None   # removing it now would stop its own run
+            cron_jobs.mark_job_run(job["id"], True)
+        assert len(cron_jobs.list_jobs(include_disabled=True)) == 2   # next Monday's, and the run that just ended
+        w.store.put_settings({"goals": False})
+        goals.reconcile_checkin_job(w.store, "otto")
+        assert cron_jobs.list_jobs(include_disabled=True) == []
+
+
+@needs_cron
+def test_a_check_in_that_ended_without_planning_the_next_is_planned_again(tmp_path):
+    clock = Clock()
+    s = store(tmp_path, clock)
+    a_goal(s)
+    with cron_jobs.use_cron_store(tmp_path):
+        goals.reconcile_checkin_job(s, "otto")
+        ended = _ours(s)
+        _run_starts(ended)
+        cron_jobs.mark_job_run(ended["id"], False, "the model didn't answer")
+        clock.to(MONDAY_AFTER)
+        goals.reconcile_checkin_job(s, "otto")   # what every load does
+        left = cron_jobs.list_jobs(include_disabled=True)
+        assert [j["id"] for j in left] == [_ours(s)["id"]] and left[0]["id"] != ended["id"]
+        assert left[0]["name"] == goals.CHECKIN_JOB_NAME and left[0]["enabled"] and left[0]["next_run_at"]
+
+
+@needs_cron
+def test_the_guard_holds_to_the_end_of_a_run_that_planned_the_next_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(tasks, "bot_home", lambda profile: tmp_path)
+    clock = Clock()
+    w = Wired(tmp_path, clock=clock)
+    goal = a_goal(w.store)
+
+    def refused(session_id, bot="otto"):
+        return goals.guard("send_message", session_id, lambda: w.store, bot) is not None
+    with cron_jobs.use_cron_store(tmp_path):
+        goals.reconcile_checkin_job(w.store, "otto")
+        clock.to(MONDAY_AFTER)
+        job = _ours(w.store)
+        run = _run_starts(job)
+        w.call("goals_next_review", session_id=run)
+        w.call("goals_offer", {"kind": "checkin", "goal": goal["id"], "summary": "On track."}, session_id=run)
+        assert _ours(w.store)["id"] != job["id"]   # next Monday's job is recorded, this run is still going
+        assert refused(run) and not refused(run, "wren") and not refused("a-chat")
+        w.store.update_goal(goal["id"], w.store.get_goal(goal["id"])["rev"], {"status": "paused"})
+        goals.reconcile_checkin_job(w.store, "otto")
+        assert _ours(w.store) is None and cron_jobs.get_job(job["id"]) is not None
+        assert refused(run)   # no check-in is planned any more, and still nothing is sent from this one
+
+
+@needs_cron
+@pytest.mark.parametrize("then", ["replaced", "removed", "not registered"])
+def test_the_guard_knows_a_run_that_began_before_an_update(tmp_path, monkeypatch, then):
+    """The add-on is updated and loads in the middle of a run: only the job's id is on record, as older versions
+    left it. Whatever the first look at the timers does with that job, nothing is sent from its run."""
+    clock = Clock()
+    s = store(tmp_path, clock)
+    goal = a_goal(s)
+    with cron_jobs.use_cron_store(tmp_path):
+        goals.reconcile_checkin_job(s, "otto")
+        job = _ours(s)
+        with closing(s._write_db()) as db, db:
+            db.execute("delete from meta where key like '%job:%'")
+            db.execute("insert into meta (key, value) values ('job:checkin:otto', ?)", (json.dumps({"id": job["id"]}),))
+        run = _run_starts(job)
+        clock.to(MONDAY_AFTER)
+        if then == "removed":
+            s.update_goal(goal["id"], goal["rev"], {"status": "paused"})
+        elif then == "not registered":
+            create = cron_jobs.create_job
+
+            def saved_only(**fields):
+                error = RuntimeError("saved, but not registered")
+                error.job = create(**fields)
+                raise error
+            monkeypatch.setattr("cron.scheduler.create_job_with_scheduler_registration", saved_only)
+        goals.reconcile_checkin_job(s, "otto")
+        assert tasks.recorded_job_id(s, "checkin", "otto") != job["id"]
+        assert goals.guard("send_message", run, lambda: s, "otto") is not None
+        assert goals.guard("send_message", run, lambda: s, "wren") is None
+
+
+@needs_cron
+def test_two_goals_due_together_are_one_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(tasks, "bot_home", lambda profile: tmp_path)
+    clock = Clock()
+    w = Wired(tmp_path, clock=clock)
+    a_goal(w.store), a_goal(w.store, title="Read 12 books")
+    with cron_jobs.use_cron_store(tmp_path):
+        goals.reconcile_checkin_job(w.store, "otto")
+        clock.to(MONDAY_AFTER)
+        run = _run_starts(_ours(w.store))
+        # The second goal is this run's to look at too: the next job stays clear of it, then waits for next Monday.
+        for later in (clock.now + 15 * 60, (MONDAY_AFTER + timedelta(days=7)).replace(hour=8).timestamp()):
+            goal = w.call("goals_next_review", session_id=run)
+            w.call("goals_offer", {"kind": "checkin", "goal": goal["id"], "summary": "On track."}, session_id=run)
+            assert _ours(w.store)["schedule"]["display"] == f"once at {datetime.fromtimestamp(later):%Y-%m-%d %H:%M}"
 
 
 @needs_cron

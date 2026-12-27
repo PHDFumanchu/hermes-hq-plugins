@@ -67,6 +67,7 @@ HISTORY_WEEKS = 12
 PAGE_KEY = "goal:"            # a goal's page in task_pages: "goal:<id>" (a task's is its bare id)
 FOLDED = "folded"             # a held offer its lead was handed at a check-in: folded in, or dropped
 PERSON_TTL = 6 * 3600         # how long a typed turn says "the person is in this chat"
+RUN_ROOM = 15 * 60            # planned from inside a check-in run, the next one is at least this far off
 SETUP_KEYS = ("name", "why", "due", "measure")   # a plan offer's set-up fields: what it may set on the goal
 BUILT_ON_CAP = 3              # a plan offer's built_on: what the plan rests on, a line each
 BUILT_ON_MAX = 90
@@ -969,7 +970,8 @@ def ensure_checkin_job(at: float, store, profile: str) -> str | None:
     from cron import jobs as cron_jobs
     when = tasks.local_time(at).isoformat(timespec="minutes")   # with its offset, like tasks.ensure_check_job
     job = tasks.own_job(cron_jobs, store, "checkin", profile, CHECKIN_JOB_NAME, CHECKIN_JOB_MARK)
-    if job is None:
+    if job is None or tasks.spent(job):
+        tasks.clear_finished_jobs(cron_jobs, CHECKIN_JOB_NAME, CHECKIN_JOB_MARK)
         job = tasks.create_own_job(cron_jobs, store, "checkin", profile, CHECKIN_JOB_NAME, prompt=CHECKIN_JOB_PROMPT,
                                    schedule=when)
         log.info("hermes-hq-push: goal check-in job set for %s", when)
@@ -989,14 +991,15 @@ def remove_checkin_job(store, profile: str) -> None:
     tasks.remove_own_job(store, "checkin", profile, CHECKIN_JOB_NAME, CHECKIN_JOB_MARK)
 
 
-def reconcile_checkin_job(store, profile: str, home=None) -> None:
-    """``profile``'s check-in job: armed for its next due slot while it leads an active goal with a check-in (and
-    Tasks and Goals are on), removed otherwise. In ``home``'s schedule (``None`` = the active one). Never raises."""
+def reconcile_checkin_job(store, profile: str, home=None, wait: float = 0) -> None:
+    """``profile``'s check-in job: armed for its next due slot (``wait`` seconds from now at the earliest) while it
+    leads an active goal with a check-in (and Tasks and Goals are on), removed otherwise. In ``home``'s schedule
+    (``None`` = the active one). Never raises."""
     try:
         with tasks._cron_home(home):
             at = run_at(store, profile)
             if at is not None:
-                ensure_checkin_job(at, store, profile)
+                ensure_checkin_job(max(at, store.clock() + wait), store, profile)
             else:
                 remove_checkin_job(store, profile)
     except Exception:
@@ -1034,7 +1037,7 @@ def in_checkin_run(session_id, store_for: Callable, profile: str) -> bool:
     if not job_id:
         return False
     try:
-        return job_id == tasks.recorded_job_id(store_for(), "checkin", profile)
+        return tasks.was_own_job(store_for(), "checkin", profile, job_id)
     except Exception:
         return False
 
@@ -1332,7 +1335,9 @@ def register_tools(ctx, store_for: Callable, profile: Callable[[], str], notify:
                     notify(goal, made, bot)
                 except Exception:
                     log.debug("hermes-hq-push: goal check-in push not sent", exc_info=True)
-            reconcile_checkin_job(store, bot, tasks.bot_home(bot))
+            # The other goals due now are still this run's to look at: no second run starts beside it.
+            wait = RUN_ROOM if in_checkin_run(session_id, store_for, bot) else 0
+            reconcile_checkin_job(store, bot, tasks.bot_home(bot), wait)
         return json.dumps(out, ensure_ascii=False)
 
     def handle_update(args, **kwargs):

@@ -2437,9 +2437,29 @@ def recorded_job_id(store: "Store", kind: str, profile: str) -> str:
     return str(value.get("id") or "") if isinstance(value, dict) else ""
 
 
+def _past_job_ids(db, kind: str, profile: str) -> list:
+    row = db.execute("select value from meta where key=?", (f"past_job:{kind}:{profile}",)).fetchone()
+    return json.loads(row[0])["ids"] if row else []
+
+
+def was_own_job(store: "Store", kind: str, profile: str, job_id: str) -> bool:
+    """Whether ``job_id`` is ``profile``'s ``kind`` job, or was one of its last: a run can outlast its place here."""
+    if job_id == recorded_job_id(store, kind, profile):
+        return True
+    with closing(store._db()) as db:   # read second: a job that is replaced meanwhile is in here by then
+        return job_id in _past_job_ids(db, kind, profile)
+
+
 def record_job_id(store: "Store", kind: str, profile: str, job_id) -> None:
-    """Remember ``job_id`` as ``profile``'s ``kind`` job; ``None`` forgets it."""
+    """Remember ``job_id`` as ``profile``'s ``kind`` job; ``None`` forgets it. The one before it is kept in the same
+    step (the last 24), see was_own_job."""
     with closing(store._write_db()) as db, db:
+        row = db.execute("select json_extract(value, '$.id') from meta where key=? and json_valid(value)",
+                         (f"job:{kind}:{profile}",)).fetchone()
+        if row and row[0] and row[0] != job_id:
+            past = [i for i in _past_job_ids(db, kind, profile) if i != row[0]][-23:] + [row[0]]
+            db.execute("insert into meta (key, value) values (?, ?) on conflict(key) do update set value=excluded.value",
+                       (f"past_job:{kind}:{profile}", json.dumps({"ids": past})))
         if job_id:
             db.execute("insert into meta (key, value) values (?, ?) on conflict(key) do update set value=excluded.value",
                        (f"job:{kind}:{profile}", json.dumps({"id": job_id})))
@@ -2457,13 +2477,32 @@ def own_job(cron_jobs, store: "Store", kind: str, profile: str, name: str, mark:
         if job is not None:
             return job
         record_job_id(store, kind, profile, None)   # removed by hand since: forget it, quietly
-    names = {name.casefold(), (name + OWN_JOB_SUFFIX).casefold()}
     for job in cron_jobs.list_jobs(include_disabled=True):
-        if ((job.get("name") or "").strip().casefold() in names and mark in (job.get("prompt") or "")
-                and job.get("deliver") == "local"):
+        if _is_ours(job, name, mark):
             record_job_id(store, kind, profile, job["id"])
             return job
     return None
+
+
+def _is_ours(job: dict, name: str, mark: str) -> bool:
+    return ((job.get("name") or "").strip().casefold() in {name.casefold(), (name + OWN_JOB_SUFFIX).casefold()}
+            and mark in (job.get("prompt") or "") and job.get("deliver") == "local")
+
+
+def spent(job: dict) -> bool:
+    """A one-time job whose one run has started or is over. Hermes takes no new date for it: one set during the run is
+    dropped when the run ends, and a finished job refuses it. The next run needs a new job."""
+    repeat = job.get("repeat") or {}
+    return (job.get("schedule") or {}).get("kind") == "once" and (
+        job.get("state") in ("completed", "error") or 0 < (repeat.get("times") or 0) <= (repeat.get("completed") or 0))
+
+
+def clear_finished_jobs(cron_jobs, name: str, mark: str) -> None:
+    """Our one-time jobs whose run is over leave the schedule (Hermes keeps them a week). One still running stays:
+    Hermes stops a run when its job is removed."""
+    for job in cron_jobs.list_jobs(include_disabled=True):
+        if _is_ours(job, name, mark) and job.get("state") == "completed":
+            cron_jobs.remove_job(job["id"])
 
 
 def create_own_job(cron_jobs, store: "Store", kind: str, profile: str, name: str, **fields) -> dict:
@@ -2495,6 +2534,7 @@ def remove_own_job(store: "Store", kind: str, profile: str, name: str, mark: str
         if job is not None:
             cron_jobs.remove_job(job["id"])
             record_job_id(store, kind, profile, None)
+        clear_finished_jobs(cron_jobs, name, mark)
     except Exception:
         log.debug("hermes-hq-push: tasks %s job not removed", kind, exc_info=True)
 
@@ -2584,7 +2624,8 @@ def ensure_check_job(at: float, store: "Store", profile: str) -> None:
     when = local_time(at).isoformat(timespec="minutes")   # with its offset, so Hermes can't read it in another zone
     try:
         job = own_job(cron_jobs, store, "check", profile, CHECK_JOB_NAME, PREP_JOB_MARK)
-        if job is None:
+        if job is None or spent(job):
+            clear_finished_jobs(cron_jobs, CHECK_JOB_NAME, PREP_JOB_MARK)
             create_own_job(cron_jobs, store, "check", profile, CHECK_JOB_NAME, prompt=PREP_JOB_PROMPT, schedule=when)
             log.info("hermes-hq-push: tasks check job set for %s", when)
             return
@@ -2603,6 +2644,14 @@ def remove_check_job(store: "Store", profile: str) -> None:
     remove_own_job(store, "check", profile, CHECK_JOB_NAME, PREP_JOB_MARK)
 
 
+def _check_under_way(store: "Store", profile: str) -> bool:
+    """Whether Hermes has taken "Task check" for its run (it marks the job until that run ends). A managed Hermes gives
+    a run its own process, which loads this add-on and reconciles before the first word."""
+    from cron import jobs as cron_jobs
+    job = own_job(cron_jobs, store, "check", profile, CHECK_JOB_NAME, PREP_JOB_MARK) or {}
+    return bool(job.get("run_claim") or job.get("fire_claim"))
+
+
 def reconcile_prep_job(store: Store, profile: str, home=None) -> None:
     """Ensure or remove ``profile``'s jobs to match its open prep tasks, in ``home``'s schedule (``bot_home(profile)``;
     ``None`` = the active one): "Task prep" every few hours while some can be worked on now, and "Task check" once,
@@ -2618,7 +2667,7 @@ def reconcile_prep_job(store: Store, profile: str, home=None) -> None:
                 remove_prep_job(store, profile)
             if next_check is not None:
                 ensure_check_job(next_check, store, profile)
-            else:
+            elif not (ready and _check_under_way(store, profile)):   # else that run is on its way to the ready ones
                 remove_check_job(store, profile)
     except Exception:
         log.debug("hermes-hq-push: tasks prep job not reconciled", exc_info=True)
