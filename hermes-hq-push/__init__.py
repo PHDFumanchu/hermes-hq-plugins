@@ -101,6 +101,8 @@ its due reminders unopened (push.TasksWatcher).
 or Auto-review asks on an install without PyYAML too (it ran without asking there).
 0.9.113: Task check and Goal check-in run at the hour planned on the clock set in Hermes (they were read hours off on a
 server with another zone), and each run gets a new job, so the next check comes too.
+0.9.114: a reply that couldn't finish ends its Lock Screen card Failed, and alerts a device that asked for kind
+"turnError" (never why). A job that delivers only to the Inbox may show HQ's cards (_is_pure_inbox_cron).
 """
 import importlib.util
 import logging
