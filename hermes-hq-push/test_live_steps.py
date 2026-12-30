@@ -518,7 +518,7 @@ def test_hooks_only_queue(tmp_path):
     live.step("terminal", args, "s1", "otto")
     live.step("todo", {}, "s1", "otto")
     live.ended("s1", "")
-    assert queued == [("step", "terminal", {"command": "ls"}, "s1", "otto"), ("end", "s1", "default")]
+    assert queued == [("step", "terminal", {"command": "ls"}, "s1", "otto"), ("end", "s1", "default", False)]
     assert queued[0][2] is not args
 
 
@@ -678,7 +678,8 @@ def test_plugin_hooks(monkeypatch):
     plugin.on_session_end(session_id="s1", completed=True, interrupted=False, platform="desktop")
     plugin.on_session_end(session_id="s1", completed=False, interrupted=True)
     plugin.on_session_end(session_id="", completed=True)
-    assert calls[1:] == [("end", "s1", "otto")]
+    plugin.on_session_end(session_id="s2", completed=False, failed=True, interrupted=False)
+    assert calls[1:] == [("end", "s1", "otto", False), ("end", "s2", "otto", True)]
     # Never into Hermes.
     plugin._live = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
     assert plugin.pre_tool_call(tool_name="terminal", args={"command": "ls"}, session_id="s1") is None

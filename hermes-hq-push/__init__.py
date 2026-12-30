@@ -770,14 +770,14 @@ def _live_step(tool_name, args, kwargs):
         log.debug("hermes-hq-push: live step skipped")
 
 
-def on_session_end(session_id="", interrupted=False, **kwargs):
+def on_session_end(session_id="", interrupted=False, failed=False, **kwargs):
     """[live-steps] A turn ended (fires once per turn; a teardown repeat carries interrupted=True): its Lock Screen card
-    ends Done. An interrupted turn is left to the app: a /stop or a new message comes from someone with the app open,
-    and the next turn may carry on the same card."""
+    ends Done, or Failed. An interrupted turn is left to the app: a /stop or a new message comes from someone with the
+    app open, and the next turn may carry on the same card."""
     try:
         if interrupted or not session_id:
             return
-        _live().ended(session_id, _profile())
+        _live().ended(session_id, _profile(), bool(failed))
     except Exception:
         log.debug("hermes-hq-push: live end skipped")
 
