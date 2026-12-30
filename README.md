@@ -14,6 +14,11 @@ when the app isn't open. Approvals carry **Approve once** and **Deny** buttons t
 
 Without this plugin, Hermes HQ can only alert you while it's open, or for about 20 seconds after you leave it.
 
+With version 0.9.114, a reply that breaks off, for example at a usage limit, ends its Lock Screen card with **Failed**
+instead of **Done**. An app that supports it also alerts you while it's closed, if **Turn Failed** is on in
+Settings › Notifications. The alert never says why; the reason stays in the chat. A reply you stopped stays quiet. A
+scheduled job that delivers only to your Inbox can now show cards there. Update and restart Hermes.
+
 With version 0.9.113, weekly Goal check-ins and a bot's planned looks at a task keep coming. Before, only the first one
 ran. They also follow the time zone set in Hermes, which matters on a rented server or in Docker, where the computer's
 own clock is usually on UTC. Quiet hours and the check-in time now mean the hour in that zone. Update and restart Hermes.
@@ -666,6 +671,9 @@ browser, and its sign-ins, between turns. Hermes HQ lists it whenever it's runni
 and sign in to sites before the bot needs them.
 
 ### Chrome refresh and sign-ins
+
+From version 3.13.3, a Chrome nobody has used since it started waits four hours for its refresh. Before, one use was
+enough to have it restarted every hour for the rest of the day.
 
 The plugin refreshes an old Chrome only while its browser is unused. These environment settings are read when a
 refresh is considered (the older `DISPATCH_BROWSER_` prefix is also accepted):
